@@ -3,7 +3,8 @@ const root = document.getElementById('app');
 const levelColors = {'*':'#e8f5ee','**':'#eaf1ff','***':'#fff2e0'};
 const levelText = {'*':'#166534','**':'#1e40af','***':'#9a3412'};
 // Leerkracht (november 2026): geen wachtwoord meer. Aanmelden via MELK (inloglink per mail).
-//   elke leerkracht  -> werkbladen en correctiesleutels   (state.werkbladMode)
+//   werkbladen en correctiesleutels (state.werkbladMode): wie het meesterbestand toelaat
+//                    (tabblad Apps, kolom "Werkbladen voor": beheerder of alle leerkrachten; vanaf MELK-hart 1.27)
 //   beheerder        -> ook reeksen hernoemen en bewerken  (state.teacherMode)
 // De server (netlify/functions/oefeningen.js) controleert bij MELK of iemand beheerder is.
 
@@ -205,6 +206,12 @@ function openTeacherLogin(){
     try { sessionStorage.removeItem(K_NAAR_LK); } catch(e) {}
     if(!r || !r.ok){
       document.getElementById('lkWachtTekst').innerHTML = (r && r.fout ? r.fout : 'Er liep iets mis.') + '<br><button class="bigbtn" style="margin-top:.8rem" onclick="this.closest(\'.modal-bg\').remove()">Sluiten</button>';
+      return;
+    }
+    // werkbladen: het meesterbestand beslist; een oudere versie van het hart stuurt dat nog niet mee -> enkel de beheerder
+    const magWB = r.werkbladen !== undefined ? !!r.werkbladen : !!r.beheerder;
+    if(!r.beheerder && !magWB){
+      document.getElementById('lkWachtTekst').innerHTML = 'Je bent aangemeld als ' + escHtml(r.naam || 'leerkracht') + '.<br>De werkbladen en correctiesleutels van deze app zijn voorbehouden aan de beheerder van MELK. Vraag ze aan de beheerder.<br><button class="bigbtn" style="margin-top:.8rem" onclick="this.closest(\'.modal-bg\').remove()">Sluiten</button>';
       return;
     }
     bg.remove();

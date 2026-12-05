@@ -97,6 +97,20 @@ function speakBlankAware(rawPrefix, rawSuffix){
   if(m){ verbHint = m[1]; prefix = prefix.replace(/^\([^)]+\)\s*/, ''); }
   speakQueueParts(verbHint, [prefix, rawSuffix]);
 }
+/* Herkennen-oefening ZONDER zin met "..." (bv. enkel "koken" met de keuzes "Verandert (niet) van klank",
+   of "opengesteld" met de spellingregels): dan hoort er een duidelijke vraag bij, in de app én op het werkblad.
+   Extra uitleg met een pijl (bv. "koken → kookte") verraadt het antwoord en wordt dus niet getoond. */
+function identifyVraag(it, kort){
+  const p = String((it && it.prompt) || '').trim();
+  if(!p || /\.\.\.|___/.test(p)) return null;               // gewone "Vul de zin aan: ..."
+  const opts = ((it.options) || []).join('|').toLowerCase();
+  const info = it.extraInfo && !/→/.test(it.extraInfo) ? String(it.extraInfo).trim() : '';
+  const basis = p + (info ? ' (… ' + info + ')' : '');
+  const scheiding = / — /.test(basis) ? ' ' : ' — ';
+  if(/verandert van klank/.test(opts)) return kort ? basis + ' (verleden tijd)' : basis + scheiding + 'Verandert dit werkwoord van klank in de verleden tijd?';
+  if(/verlengingsregel|verdubbelen|verenkelen|hoorwoord|weetwoord/.test(opts)) return basis + scheiding + 'Welke spellingregel hoort bij dit voltooid deelwoord?';
+  return basis;
+}
 /* Voor Herkennen-oefeningen: "Vul de zin aan: Mama ... de dokter." -> twee zinsdelen. */
 function speakBlankPrompt(prompt){
   const text = (prompt||'').replace(/^Vul de zin aan:\s*/i,'');
@@ -568,13 +582,21 @@ async function gatherWerkbladSecties(source, srcId){
   let tense = '';
   // per niveau een eigen, NIET-cumulatieve pool (dus enkel items die exact dat niveau dragen)
   const perNiveau = { '*': {A:[],Z:[],S:[]}, '**': {A:[],Z:[],S:[]}, '***': {A:[],Z:[],S:[]} };
+  // schrijfopdrachten (zin herschrijven, zelf een tekstje schrijven): achteraan hun niveau, binnen het budget
+  const schrijfPerNiveau = { '*':[], '**':[], '***':[] };
 
   if(source==='handboek'){
     const d = await getLesData(srcId);
     titel = (d.titel||'').replace(/\s*\(TK\d+\)\s*$/, '');
     tense = d.tense;
-    (d.identify||[]).filter(it=>!it.plain && perNiveau[it.level]).forEach(it=>
-      perNiveau[it.level].A.push({ prompt: cleanPrompt(it.prompt), options: it.options, correct: it.options[it.correctIndex] }));
+    // herkennen: ook de "plain"-vragen (bv. "In Egypte <u>staan</u> veel piramides. Welk geval is dit?");
+    // het onderlijnde woord blijft onderlijnd op het werkblad (⟦…⟧ wordt <u>…</u> bij het tekenen)
+    (d.identify||[]).filter(it=>perNiveau[it.level]).forEach(it=>{
+      const prompt = it.plain
+        ? String(it.prompt||'').replace(/<u>(.*?)<\/u>/gi, '⟦$1⟧').replace(/<[^>]+>/g, '').trim()
+        : (identifyVraag(it, true) || cleanPrompt(it.prompt));
+      perNiveau[it.level].A.push({ prompt, options: it.options, correct: it.options[it.correctIndex] });
+    });
     (d.persoonsvorm||[]).forEach(it=>{ const lvl = it.level||'*'; if(perNiveau[lvl]) perNiveau[lvl].Z.push({ prompt: cleanPrompt(it.prompt), answer: it.answer }); });
     (d.fillin||[]).forEach(it=>{
       const lvl = it.level||'**'; // zelfde standaardwaarde als de echte oefeningen-motor gebruikt
@@ -590,6 +612,35 @@ async function gatherWerkbladSecties(source, srcId){
       const v = d.vrijezin[0];
       perNiveau['***'].Z.push({ prompt: `Schrijf zelf een goede zin met het werkwoord "${v.infinitief}".`, answer: '(eigen antwoord)', schrijfruimte: true });
     }
+    // Op papier staat alles samen op één blad: een vorm die bij een herkenningsvraag al onderlijnd staat
+    // (bv. "Setne <u>hoorde</u> …"), mag niet ook nog eens als in te vullen antwoord voorkomen.
+    const onderlijnd = new Set();
+    ['*','**','***'].forEach(l=> perNiveau[l].A.forEach(it=> (it.prompt.match(/⟦(.*?)⟧/g) || []).forEach(w=> onderlijnd.add(w.slice(1, -1).trim().toLowerCase()))));
+    if(onderlijnd.size) ['*','**','***'].forEach(l=>{ perNiveau[l].Z = perNiveau[l].Z.filter(it=> !onderlijnd.has(String(it.answer||'').trim().toLowerCase())); });
+    // alle in te vullen antwoorden (om te vermijden dat een te herschrijven zin er een verklapt)
+    const antwoorden = new Set();
+    ['*','**','***'].forEach(l=> [...perNiveau[l].Z, ...perNiveau[l].S].forEach(it=> String(it.answer||'').toLowerCase().split(/\s+/).forEach(w=> w && antwoorden.add(w))));
+    const kaal = (t)=> String(t||'').toLowerCase().replace(/[^a-zà-ÿ]+/g, ' ').trim();
+    const alleZinnen = ['*','**','***'].flatMap(l=> perNiveau[l].Z.map(it=> kaal(it.prompt)));
+    const verklapt = (z)=> (String(z.zin) + ' ' + String(z.antwoord)).toLowerCase().split(/[^a-zà-ÿ]+/).some(w=> w && w.length >= 4 && antwoorden.has(w))
+      || alleZinnen.some(t=> t.includes(kaal(z.zin)));   // dezelfde zin staat al als andere oefening op het blad
+    // zin herschrijven (zoals in de app, niveau volgens zinvtLevel, standaard **): 2 zinnen, bij voorkeur zonder verklapte antwoorden
+    if(d.zinvt && d.zinvt.length){
+      const lvl = perNiveau[d.zinvtLevel] ? d.zinvtLevel : '**';
+      const kandidaten = seededShuffle(d.zinvt.filter(z=>z && z.zin), stringHash('zinvt|' + srcId));
+      const gekozenZinnen = [...kandidaten.filter(z=> !verklapt(z)), ...kandidaten.filter(verklapt)].slice(0, 2);
+      gekozenZinnen.forEach((z, j)=>
+        schrijfPerNiveau[lvl].push({ prompt: z.zin, answer: z.antwoord, schrijfruimte: true, kop: j===0 ? (d.zinvtLabel || 'Herschrijf deze zin:') : '', lijnen: 1, plaatsen: 1 }));
+      // staat een antwoord toch in zo'n zin, dan valt die invuloefening weg (er is genoeg ander materiaal)
+      const inZinnen = new Set(gekozenZinnen.flatMap(z=> (String(z.zin) + ' ' + String(z.antwoord)).toLowerCase().split(/[^a-zà-ÿ]+/)).filter(Boolean));
+      ['*','**','***'].forEach(l=>{ perNiveau[l].Z = perNiveau[l].Z.filter(it=> !inZinnen.has(String(it.answer||'').trim().toLowerCase())); });
+    }
+    // de schrijfopdracht van de app (vrijetekst, standaard ***): 1 opdracht met 3 schrijflijnen
+    const vts = Array.isArray(d.vrijetekst) ? d.vrijetekst : (d.vrijetekst ? [d.vrijetekst] : []);
+    vts.filter(v=>v && v.opdracht).slice(0, 1).forEach(v=>{
+      const lvl = perNiveau[v.level] ? v.level : '***';
+      schrijfPerNiveau[lvl].push({ prompt: v.opdracht, answer: '(eigen antwoord)', schrijfruimte: true, lijnen: 3, plaatsen: 3 });
+    });
   } else if(source==='reeks'){
     const t = WERKWOORDEN_DATA[srcId.key];
     const s = await getSet(srcId.key, srcId.setNum);
@@ -611,6 +662,36 @@ async function gatherWerkbladSecties(source, srcId){
   }
 
   const seedBasis = stringHash(source + '|' + JSON.stringify(srcId));
+
+  // Geen verklapte antwoorden op één blad: in het handboek komt dezelfde zin soms twee keer voor met een
+  // andere leemte (bv. "Het ... boek werd geïllustreerd" en "Het vertaalde boek werd ..."). Op papier zie je
+  // dan het antwoord van de ene oefening in de andere staan. We houden telkens maar één van zo'n paar over
+  // (eerst ★, dan ★★, dan ★★★); de herkenningsvragen en schrijfopdrachten blijven altijd staan.
+  {
+    const woorden = (t)=> String(t||'').replace(/[⟦⟧]/g, '').toLowerCase().split(/[^a-zà-ÿ0-9]+/).filter(Boolean);
+    const bevat = (tekst, antwoord)=>{
+      const a = woorden(antwoord); if(!a.length || /^\(/.test(String(antwoord))) return false;
+      if(a.length === 1 && a[0].length < 4) return false;   // korte woordjes (is, ben, heb, zag …) verklappen niets
+      const t = woorden(tekst);
+      for(let i=0; i+a.length<=t.length; i++){ if(a.every((w,k)=> t[i+k]===w)) return true; }
+      return false;
+    };
+    const vasteTeksten = [];
+    ['*','**','***'].forEach(l=>{ perNiveau[l].A.forEach(it=> vasteTeksten.push(it.prompt)); schrijfPerNiveau[l].forEach(it=> vasteTeksten.push(it.prompt + ' ' + (it.answer||''))); });
+    const gehouden = [];   // {prompt, answer}
+    ['*','**','***'].forEach((l, i)=>{
+      ['Z','S'].forEach(pool=>{
+        const volgorde = seededShuffle(perNiveau[l][pool], seedBasis + 300 + i * 10 + (pool==='S' ? 5 : 0));
+        const blijft = new Set();
+        volgorde.forEach(it=>{
+          const botst = vasteTeksten.some(t=> bevat(t, it.answer))
+            || gehouden.some(g=> bevat(g.prompt, it.answer) || bevat(it.prompt, g.answer));
+          if(!botst){ gehouden.push(it); blijft.add(it); }
+        });
+        perNiveau[l][pool] = perNiveau[l][pool].filter(it=> blijft.has(it));
+      });
+    });
+  }
 
   // Letter-hint-oefeningen: reserveer dit EERST (vast, niet willekeurig bij
   // elke keer openen), vóór de gewone secties samengesteld worden — zo staan
@@ -650,7 +731,8 @@ async function gatherWerkbladSecties(source, srcId){
   const secties = {};
   ['*','**','***'].forEach((lvl,i)=>{
     const p = perNiveau[lvl];
-    const budgetOverGewoon = Math.max(0, WERKBLAD_BUDGET[lvl] - gehusseldPerNiveau[lvl].length);
+    const schrijfPlaatsen = schrijfPerNiveau[lvl].reduce((s, it)=> s + (it.plaatsen || 1), 0);
+    const budgetOverGewoon = Math.max(0, WERKBLAD_BUDGET[lvl] - gehusseldPerNiveau[lvl].length - schrijfPlaatsen);
     const eigen = kiesVoorNiveau(p.A, p.Z, p.S, budgetOverGewoon, seedBasis + i*100);
     const eigenKeys = new Set(eigen.map(keyOf));
     const restVanDitNiveau = [...p.A, ...p.Z, ...p.S].filter(it=> !eigenKeys.has(keyOf(it)));
@@ -664,7 +746,7 @@ async function gatherWerkbladSecties(source, srcId){
       aangevuld = [...eigen, ...geleend];
     }
 
-    secties[lvl] = [...aangevuld, ...gehusseldPerNiveau[lvl]];
+    secties[lvl] = [...aangevuld, ...gehusseldPerNiveau[lvl], ...schrijfPerNiveau[lvl]];
     leftoverPool = [...leftoverPool, ...restVanDitNiveau];
   });
 
@@ -675,7 +757,9 @@ function renderWerkbladItemsHTML(items, startNr){
   return items.map((it,i)=>{
     const nr = startNr + i;
     if(it.options){
-      return `<li class="oefening" value="${nr}"><span class="opgave">${escHtml(it.prompt)}</span><br>
+      const vraag = escHtml(it.prompt).replace(/⟦(.*?)⟧/g, '<u>$1</u>');   // onderlijnd woord (herkennen)
+      const kortGenoeg = (it.prompt.length + it.options.join('').length + 6 * it.options.length) <= 85;   // past op één regel
+      return `<li class="oefening" value="${nr}"><span class="opgave">${vraag}</span>${kortGenoeg ? ' &nbsp; ' : '<br>'}
         <span class="mc-opties">${it.options.map(o=>`<span class="mc-optie">${escHtml(o)}</span>`).join(' &nbsp;–&nbsp; ')}</span></li>`;
     }
     if(it.letterhint){
@@ -687,8 +771,10 @@ function renderWerkbladItemsHTML(items, startNr){
       return `<li class="oefening" value="${nr}"><span class="opgave">${bank} ${opgave}</span></li>`;
     }
     if(it.schrijfruimte){
-      return `<li class="oefening" value="${nr}"><span class="opgave">${escHtml(it.prompt)}</span>
-        <div class="schrijflijn"></div><div class="schrijflijn"></div></li>`;
+      const kop = it.kop ? `<span class="schrijfkop">${escHtml(it.kop)}</span><br>` : '';
+      const lijnen = '<div class="schrijflijn"></div>'.repeat(it.lijnen || 2);
+      return `<li class="oefening" value="${nr}">${kop}<span class="opgave">${escHtml(it.prompt)}</span>
+        ${lijnen}</li>`;
     }
     const opgave = escHtml(it.prompt).replace(/\.\.\./, '<span class="leemte"></span>');
     if(it.keuzeopties && it.keuzeopties.length){
@@ -725,6 +811,7 @@ const WERKBLAD_STYLE = `
   .letterbox { display:inline-block; min-width:1em; padding:0 2px; text-align:center; border-bottom:1.5px solid #333; font-weight:bold; }
   .letterbank { font-weight:bold; letter-spacing:2px; color:#333; }
   .letterbox.onthuld { color:#333; }
+  .schrijfkop { font-style:italic; color:#444; }
 </style>`;
 
 /* We printen NIET met window.print() op het scherm dat in de app zelf te zien
@@ -1430,9 +1517,10 @@ function renderIdentify(data){
     <div class="options">${opts}</div>
     <div id="fb" class="feedback"></div>`;
   }
-  setTimeout(()=>speakBlankPrompt(data.prompt),50);
+  const vraag = identifyVraag(data);
+  if(vraag) setTimeout(()=>speak(vraag),50); else setTimeout(()=>speakBlankPrompt(data.prompt),50);
   return `<span class="level-badge" style="background:${levelColors[data.level]};color:${levelText[data.level]}">${data.level}</span>
-    <p class="prompt">Vul de zin aan: ${data.prompt}</p>
+    <p class="prompt">${vraag ? escHtml(vraag) : 'Vul de zin aan: ' + String(data.prompt).replace(/^Vul de zin aan:\s*/i, '')}</p>
     <div class="options">${opts}</div>
     <div id="fb" class="feedback"></div>`;
 }
